@@ -1,0 +1,862 @@
+//! Окно плеера (egui) и связь с «Сейчас играет» macOS (souvlaki).
+
+use std::sync::atomic::Ordering;
+use std::sync::mpsc::{self, Receiver};
+use std::sync::Arc;
+use std::time::Duration;
+
+use eframe::egui::{self, Align, Color32, Layout, RichText, Vec2};
+use rodio::{MixerDeviceSink, Player};
+use souvlaki::{
+    MediaControlEvent, MediaControls, MediaMetadata, MediaPlayback, MediaPosition, PlatformConfig,
+    SeekDirection,
+};
+
+use crate::artwork;
+use crate::loader::{self, Event, MediaSource, Shared};
+use crate::meta::TrackInfo;
+
+const STORAGE_KEY: &str = "audio_player_mac_state";
+const AUDIO_EXTENSIONS: &[&str] = &[
+    "mp3", "flac", "m4a", "mp4", "aac", "alac", "ogg", "oga", "opus", "wav", "aif", "aiff", "caf",
+    "mka", "webm",
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PlayState {
+    Stopped,
+    Loading,
+    Playing,
+    Paused,
+}
+
+/// То, что сохраняется между запусками.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Saved {
+    playlist: Vec<MediaSource>,
+    volume: f32,
+}
+
+/// Картинка, загруженная в egui. URI уникален, чтобы egui не показывал старую из кэша.
+struct Picture {
+    uri: String,
+    bytes: Arc<[u8]>,
+}
+
+pub struct App {
+    rt: tokio::runtime::Runtime,
+    _sink: MixerDeviceSink,
+    shared: Shared,
+    rx: Receiver<Event>,
+    http: reqwest::Client,
+
+    playlist: Vec<MediaSource>,
+    current: Option<usize>,
+    generation: u64,
+    state: PlayState,
+    duration: Option<Duration>,
+    seekable: bool,
+    live: bool,
+    volume: f32,
+    seek_drag: Option<f32>,
+
+    info: TrackInfo,
+    cover: Option<Picture>,
+    artist_image: Option<Picture>,
+    artist_requested: Option<String>,
+    cover_requested: Option<(String, String)>,
+    picture_counter: u64,
+    error: Option<String>,
+    url_input: String,
+
+    controls: Option<MediaControls>,
+    media_rx: Receiver<MediaControlEvent>,
+    now_playing_cover: Option<String>,
+}
+
+impl App {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        start_with: Vec<MediaSource>,
+    ) -> anyhow::Result<Self> {
+        egui_extras::install_image_loaders(&cc.egui_ctx);
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .worker_threads(2)
+            .build()?;
+
+        let mut sink = rodio::DeviceSinkBuilder::open_default_sink()?;
+        sink.log_on_drop(false);
+        let player = Arc::new(Player::connect_new(sink.mixer()));
+
+        let (tx, rx) = mpsc::channel();
+        let shared = Shared {
+            player,
+            generation: Default::default(),
+            tx,
+            ctx: cc.egui_ctx.clone(),
+        };
+
+        let saved: Option<Saved> = cc
+            .storage
+            .and_then(|s| s.get_string(STORAGE_KEY))
+            .and_then(|s| serde_json::from_str(&s).ok());
+        let (mut playlist, volume) = match saved {
+            Some(s) => (s.playlist, s.volume.clamp(0.0, 1.5)),
+            None => (Vec::new(), 0.8),
+        };
+        shared.player.set_volume(volume);
+
+        // «Сейчас играет» и медиаклавиши. Создаётся в главном потоке, когда окно уже есть.
+        let (media_tx, media_rx) = mpsc::channel();
+        let controls = match MediaControls::new(PlatformConfig {
+            display_name: "Audio Player",
+            dbus_name: "audio_player_mac",
+            hwnd: None,
+        }) {
+            Ok(mut controls) => {
+                let ctx = cc.egui_ctx.clone();
+                let attached = controls.attach(move |event| {
+                    let _ = media_tx.send(event);
+                    ctx.request_repaint();
+                });
+                match attached {
+                    Ok(()) => Some(controls),
+                    Err(e) => {
+                        tracing::warn!("медиаклавиши недоступны: {e:?}");
+                        None
+                    }
+                }
+            }
+            Err(e) => {
+                tracing::warn!("«Сейчас играет» недоступно: {e:?}");
+                None
+            }
+        };
+
+        let first_new = playlist.len();
+        for item in start_with {
+            if !playlist.contains(&item) {
+                playlist.push(item);
+            }
+        }
+
+        let mut app = Self {
+            rt,
+            _sink: sink,
+            shared,
+            rx,
+            http: artwork::client(),
+            playlist,
+            current: None,
+            generation: 0,
+            state: PlayState::Stopped,
+            duration: None,
+            seekable: false,
+            live: false,
+            volume,
+            seek_drag: None,
+            info: TrackInfo::default(),
+            cover: None,
+            artist_image: None,
+            artist_requested: None,
+            cover_requested: None,
+            picture_counter: 0,
+            error: None,
+            url_input: String::new(),
+            controls,
+            media_rx,
+            now_playing_cover: None,
+        };
+        if first_new < app.playlist.len() {
+            app.play_index(first_new);
+        }
+        Ok(app)
+    }
+
+    // ---------- управление воспроизведением ----------
+
+    fn play_index(&mut self, index: usize) {
+        let Some(source) = self.playlist.get(index).cloned() else {
+            return;
+        };
+        self.generation = self.shared.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        self.shared.player.clear();
+        self.current = Some(index);
+        self.state = PlayState::Loading;
+        self.duration = None;
+        self.seekable = false;
+        self.live = false;
+        self.error = None;
+        self.info = TrackInfo {
+            title: Some(source.label()),
+            ..Default::default()
+        };
+        self.forget_picture(true);
+        self.forget_picture(false);
+        self.artist_requested = None;
+        self.cover_requested = None;
+        self.rt
+            .spawn(loader::load(self.shared.clone(), self.generation, source));
+        self.update_now_playing();
+    }
+
+    fn toggle(&mut self) {
+        match self.state {
+            PlayState::Playing => self.pause(),
+            PlayState::Paused => self.resume(),
+            PlayState::Stopped => {
+                let index = self.current.unwrap_or(0);
+                self.play_index(index);
+            }
+            PlayState::Loading => {}
+        }
+    }
+
+    fn pause(&mut self) {
+        if self.state == PlayState::Playing {
+            self.shared.player.pause();
+            self.state = PlayState::Paused;
+            self.update_playback();
+        }
+    }
+
+    fn resume(&mut self) {
+        if self.state == PlayState::Paused {
+            self.shared.player.play();
+            self.state = PlayState::Playing;
+            self.update_playback();
+        }
+    }
+
+    fn stop(&mut self) {
+        // Новое поколение: запоздавшие результаты загрузки будут отброшены.
+        self.generation = self.shared.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        self.shared.player.clear();
+        self.state = PlayState::Stopped;
+        self.update_playback();
+    }
+
+    fn next(&mut self) {
+        match self.current {
+            Some(i) if i + 1 < self.playlist.len() => self.play_index(i + 1),
+            None if !self.playlist.is_empty() => self.play_index(0),
+            _ => self.stop(),
+        }
+    }
+
+    fn previous(&mut self) {
+        // Как в обычных плеерах: если трек играет дольше 3 секунд, начинаем его сначала.
+        if self.seekable && self.shared.player.get_pos() > Duration::from_secs(3) {
+            self.seek(Duration::ZERO);
+            return;
+        }
+        match self.current {
+            Some(i) if i > 0 => self.play_index(i - 1),
+            Some(i) => self.play_index(i),
+            None => {}
+        }
+    }
+
+    fn seek(&mut self, pos: Duration) {
+        if !self.seekable {
+            return;
+        }
+        let pos = match self.duration {
+            Some(d) => pos.min(d.saturating_sub(Duration::from_millis(500))),
+            None => pos,
+        };
+        if let Err(e) = self.shared.player.try_seek(pos) {
+            tracing::warn!("перемотка не удалась: {e}");
+        }
+        self.update_playback();
+    }
+
+    fn seek_by(&mut self, direction: SeekDirection, amount: Duration) {
+        let pos = self.shared.player.get_pos();
+        let target = match direction {
+            SeekDirection::Forward => pos + amount,
+            SeekDirection::Backward => pos.saturating_sub(amount),
+        };
+        self.seek(target);
+    }
+
+    fn set_volume(&mut self, volume: f32) {
+        self.volume = volume;
+        self.shared.player.set_volume(volume);
+    }
+
+    // ---------- плейлист ----------
+
+    fn add_sources(&mut self, sources: Vec<MediaSource>, play_first: bool) {
+        let mut first = None;
+        for source in sources {
+            let index = match self.playlist.iter().position(|s| *s == source) {
+                Some(i) => i,
+                None => {
+                    self.playlist.push(source);
+                    self.playlist.len() - 1
+                }
+            };
+            first.get_or_insert(index);
+        }
+        if let Some(first) = first {
+            if play_first || self.state == PlayState::Stopped && self.current.is_none() {
+                self.play_index(first);
+            }
+        }
+    }
+
+    fn remove(&mut self, index: usize) {
+        if index >= self.playlist.len() {
+            return;
+        }
+        self.playlist.remove(index);
+        match self.current {
+            Some(c) if c == index => {
+                self.stop();
+                self.current = None;
+            }
+            Some(c) if c > index => self.current = Some(c - 1),
+            _ => {}
+        }
+    }
+
+    fn pick_files(&mut self) {
+        let files = rfd::FileDialog::new()
+            .set_title("Выберите аудиофайлы")
+            .add_filter("Аудио", AUDIO_EXTENSIONS)
+            .pick_files();
+        if let Some(files) = files {
+            self.add_sources(files.into_iter().map(MediaSource::File).collect(), false);
+        }
+    }
+
+    fn add_url(&mut self, play: bool) {
+        let url = self.url_input.trim().to_owned();
+        if url.starts_with("http://") || url.starts_with("https://") {
+            self.add_sources(vec![MediaSource::Url(url)], play);
+            self.url_input.clear();
+        } else {
+            self.error = Some("Ссылка должна начинаться с http:// или https://".into());
+        }
+    }
+
+    // ---------- события от фоновых задач ----------
+
+    fn handle_events(&mut self) {
+        while let Ok(event) = self.rx.try_recv() {
+            match event {
+                Event::Started {
+                    generation,
+                    duration,
+                    seekable,
+                    live,
+                } if generation == self.generation => {
+                    self.state = PlayState::Playing;
+                    self.duration = duration;
+                    self.seekable = seekable && duration.is_some();
+                    self.live = live;
+                    self.update_now_playing();
+                }
+                Event::Info { generation, info } if generation == self.generation => {
+                    self.apply_info(info);
+                }
+                Event::ArtistImage {
+                    generation,
+                    artist,
+                    image,
+                } if generation == self.generation => {
+                    if self.info.artist.as_deref() == Some(artist.as_str()) {
+                        self.forget_picture(false);
+                        self.artist_image = image.map(|b| self.new_picture("artist", b));
+                        self.update_now_playing();
+                    }
+                }
+                Event::AlbumCover {
+                    generation,
+                    artist,
+                    title,
+                    image: Some(image),
+                } if generation == self.generation
+                    && self.cover.is_none()
+                    && self.info.artist.as_deref() == Some(artist.as_str())
+                    && self.info.title.as_deref() == Some(title.as_str()) =>
+                {
+                    self.cover = Some(self.new_picture("cover", image));
+                    self.update_now_playing();
+                }
+                Event::Error {
+                    generation,
+                    message,
+                } if generation == self.generation => {
+                    self.state = PlayState::Stopped;
+                    self.error = Some(message);
+                    self.update_playback();
+                }
+                _ => {} // устаревшее событие от предыдущего трека
+            }
+        }
+    }
+
+    fn apply_info(&mut self, info: TrackInfo) {
+        let artist_changed = info.artist.is_some() && info.artist != self.info.artist;
+        let title_changed = info.title != self.info.title;
+        // Для радио новая песня приходит без обложки: старую убираем.
+        if info.cover.is_some() || artist_changed || (self.live && title_changed) {
+            self.forget_picture(true);
+        }
+        if artist_changed {
+            self.forget_picture(false);
+        }
+        if let Some(cover) = &info.cover {
+            self.cover = Some(self.new_picture("cover", cover.clone()));
+        }
+        // Пустые поля из новых тегов не затирают уже известные (например, имя файла).
+        let keep_title = info.title.is_none();
+        let old_title = self.info.title.take();
+        self.info = info;
+        if keep_title {
+            self.info.title = old_title;
+        }
+        self.request_artwork();
+        self.update_now_playing();
+    }
+
+    /// Ищет в интернете фото исполнителя и обложку, если их нет в файле.
+    fn request_artwork(&mut self) {
+        let generation = self.generation;
+        if let Some(artist) = self.info.artist.clone() {
+            if self.artist_requested.as_ref() != Some(&artist) {
+                self.artist_requested = Some(artist.clone());
+                let (http, shared, artist) =
+                    (self.http.clone(), self.shared.clone(), artist.clone());
+                self.rt.spawn(async move {
+                    let image = artwork::artist_image(&http, &artist)
+                        .await
+                        .inspect_err(|e| tracing::info!("фото исполнителя: {e:#}"))
+                        .ok()
+                        .flatten();
+                    shared.send(Event::ArtistImage {
+                        generation,
+                        artist,
+                        image,
+                    });
+                });
+            }
+            if let (None, Some(title)) = (&self.cover, self.info.title.clone()) {
+                let key = (artist.clone(), title.clone());
+                if self.cover_requested.as_ref() != Some(&key) {
+                    self.cover_requested = Some(key);
+                    let (http, shared) = (self.http.clone(), self.shared.clone());
+                    self.rt.spawn(async move {
+                        let image = artwork::album_cover(&http, &artist, &title)
+                            .await
+                            .inspect_err(|e| tracing::info!("обложка: {e:#}"))
+                            .ok()
+                            .flatten();
+                        shared.send(Event::AlbumCover {
+                            generation,
+                            artist,
+                            title,
+                            image,
+                        });
+                    });
+                }
+            }
+        }
+    }
+
+    fn new_picture(&mut self, kind: &str, bytes: Arc<[u8]>) -> Picture {
+        self.picture_counter += 1;
+        Picture {
+            uri: format!("bytes://{kind}-{}", self.picture_counter),
+            bytes,
+        }
+    }
+
+    fn forget_picture(&mut self, cover: bool) {
+        let slot = if cover {
+            &mut self.cover
+        } else {
+            &mut self.artist_image
+        };
+        if let Some(p) = slot.take() {
+            self.shared.ctx.forget_image(&p.uri);
+        }
+    }
+
+    // ---------- «Сейчас играет» macOS ----------
+
+    fn handle_media_keys(&mut self) {
+        while let Ok(event) = self.media_rx.try_recv() {
+            match event {
+                MediaControlEvent::Play => {
+                    if self.state == PlayState::Stopped {
+                        self.toggle()
+                    } else {
+                        self.resume()
+                    }
+                }
+                MediaControlEvent::Pause => self.pause(),
+                MediaControlEvent::Toggle => self.toggle(),
+                MediaControlEvent::Next => self.next(),
+                MediaControlEvent::Previous => self.previous(),
+                MediaControlEvent::Stop => self.stop(),
+                MediaControlEvent::Seek(dir) => self.seek_by(dir, Duration::from_secs(10)),
+                MediaControlEvent::SeekBy(dir, amount) => self.seek_by(dir, amount),
+                MediaControlEvent::SetPosition(MediaPosition(pos)) => self.seek(pos),
+                MediaControlEvent::SetVolume(v) => self.set_volume(v as f32),
+                MediaControlEvent::OpenUri(uri) => {
+                    self.url_input = uri;
+                    self.add_url(true);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn update_now_playing(&mut self) {
+        // macOS берёт обложку по адресу, поэтому сохраняем картинку во временный файл.
+        let picture = self.cover.as_ref().or(self.artist_image.as_ref());
+        let cover_url = picture.and_then(|p| {
+            if self
+                .now_playing_cover
+                .as_deref()
+                .is_some_and(|u| u.ends_with(&p.uri[8..]))
+            {
+                return self.now_playing_cover.clone();
+            }
+            let path = std::env::temp_dir().join(format!("audio_player_mac-{}", &p.uri[8..]));
+            std::fs::write(&path, &p.bytes).ok()?;
+            Some(format!("file://{}", path.display()))
+        });
+        if cover_url != self.now_playing_cover {
+            if let Some(old) = self.now_playing_cover.take() {
+                let _ = std::fs::remove_file(old.trim_start_matches("file://"));
+            }
+            self.now_playing_cover = cover_url;
+        }
+
+        if let Some(controls) = &mut self.controls {
+            let _ = controls.set_metadata(MediaMetadata {
+                title: self.info.title.as_deref(),
+                artist: self.info.artist.as_deref(),
+                album: self.info.album.as_deref(),
+                cover_url: self.now_playing_cover.as_deref(),
+                duration: self.duration,
+            });
+        }
+        self.update_playback();
+    }
+
+    fn update_playback(&mut self) {
+        let progress = (!self.live).then(|| MediaPosition(self.shared.player.get_pos()));
+        let playback = match self.state {
+            PlayState::Playing | PlayState::Loading => MediaPlayback::Playing { progress },
+            PlayState::Paused => MediaPlayback::Paused { progress },
+            PlayState::Stopped => MediaPlayback::Stopped,
+        };
+        if let Some(controls) = &mut self.controls {
+            let _ = controls.set_playback(playback);
+        }
+    }
+
+    // ---------- интерфейс ----------
+
+    fn top_bar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            if ui.button("📂 Добавить файлы…").clicked() {
+                self.pick_files();
+            }
+            ui.separator();
+            let input = ui.add(
+                egui::TextEdit::singleline(&mut self.url_input)
+                    .hint_text("https://… ссылка на файл или радио")
+                    .desired_width(ui.available_width() - 190.0),
+            );
+            let enter = input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if ui.button("▶ Играть").clicked() || enter {
+                self.add_url(true);
+            }
+            if ui.button("＋ В список").clicked() {
+                self.add_url(false);
+            }
+        });
+    }
+
+    fn transport(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            let big = |s: &str| {
+                egui::Button::new(RichText::new(s).size(20.0)).min_size(Vec2::splat(36.0))
+            };
+            if ui.add(big("⏮")).on_hover_text("Предыдущий").clicked() {
+                self.previous();
+            }
+            let play_icon = if self.state == PlayState::Playing {
+                "⏸"
+            } else {
+                "▶"
+            };
+            if ui
+                .add(big(play_icon))
+                .on_hover_text("Пауза / играть")
+                .clicked()
+            {
+                self.toggle();
+            }
+            if ui.add(big("⏹")).on_hover_text("Стоп").clicked() {
+                self.stop();
+            }
+            if ui.add(big("⏭")).on_hover_text("Следующий").clicked() {
+                self.next();
+            }
+            ui.separator();
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let mut volume = self.volume;
+                if ui
+                    .add(egui::Slider::new(&mut volume, 0.0..=1.5).show_value(false))
+                    .changed()
+                {
+                    self.set_volume(volume);
+                }
+                ui.label("🔊");
+                ui.separator();
+
+                let pos = self.shared.player.get_pos();
+                if self.live {
+                    ui.label(
+                        RichText::new(format!("● В эфире  {}", fmt_time(pos)))
+                            .color(Color32::LIGHT_RED),
+                    );
+                } else {
+                    let total = self
+                        .duration
+                        .map(fmt_time)
+                        .unwrap_or_else(|| "--:--".into());
+                    ui.monospace(format!("{} / {}", fmt_time(pos), total));
+                }
+
+                if let (Some(total), false) = (self.duration, self.live) {
+                    let total_s = total.as_secs_f32().max(0.1);
+                    let mut value = self.seek_drag.unwrap_or(pos.as_secs_f32().min(total_s));
+                    ui.spacing_mut().slider_width = ui.available_width() - 8.0;
+                    let response = ui.add_enabled(
+                        self.seekable,
+                        egui::Slider::new(&mut value, 0.0..=total_s).show_value(false),
+                    );
+                    if response.dragged() || response.changed() {
+                        self.seek_drag = Some(value);
+                    }
+                    if response.drag_stopped() || (response.changed() && !response.dragged()) {
+                        self.seek_drag = None;
+                        self.seek(Duration::from_secs_f32(value));
+                    }
+                }
+            });
+        });
+        ui.add_space(6.0);
+    }
+
+    fn playlist_panel(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Плейлист");
+        ui.separator();
+        if self.playlist.is_empty() {
+            ui.label("Пусто. Добавьте файлы, перетащите их в окно или вставьте ссылку.");
+            return;
+        }
+        let mut play = None;
+        let mut remove = None;
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            for (i, item) in self.playlist.iter().enumerate() {
+                ui.horizontal(|ui| {
+                    let icon = match item {
+                        MediaSource::File(_) => "🎵",
+                        MediaSource::Url(_) => "🌐",
+                    };
+                    let selected = self.current == Some(i);
+                    let label = format!("{icon} {}", item.label());
+                    let resp = ui
+                        .selectable_label(selected, label)
+                        .on_hover_text(match item {
+                            MediaSource::File(p) => p.display().to_string(),
+                            MediaSource::Url(u) => u.clone(),
+                        });
+                    if resp.double_clicked() || (resp.clicked() && !selected) {
+                        play = Some(i);
+                    }
+                    if ui.small_button("✖").on_hover_text("Убрать").clicked() {
+                        remove = Some(i);
+                    }
+                });
+            }
+        });
+        if let Some(i) = play {
+            self.play_index(i);
+        }
+        if let Some(i) = remove {
+            self.remove(i);
+        }
+    }
+
+    fn now_playing(&mut self, ui: &mut egui::Ui) {
+        ui.vertical_centered(|ui| {
+            ui.add_space(12.0);
+            let side =
+                (ui.available_width().min(ui.available_height() - 160.0)).clamp(120.0, 420.0);
+            match self.cover.as_ref().or(self.artist_image.as_ref()) {
+                Some(p) => {
+                    ui.add(
+                        egui::Image::from_bytes(p.uri.clone(), p.bytes.clone())
+                            .fit_to_exact_size(Vec2::splat(side))
+                            .maintain_aspect_ratio(true)
+                            .corner_radius(8.0),
+                    );
+                }
+                None => {
+                    let (rect, _) = ui.allocate_exact_size(Vec2::splat(side), egui::Sense::hover());
+                    ui.painter()
+                        .rect_filled(rect, 8.0, ui.visuals().faint_bg_color);
+                    ui.painter().text(
+                        rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "♪",
+                        egui::FontId::proportional(side / 3.0),
+                        ui.visuals().weak_text_color(),
+                    );
+                }
+            }
+            ui.add_space(12.0);
+
+            let title = self.info.title.as_deref().unwrap_or("Ничего не играет");
+            ui.label(RichText::new(title).size(22.0).strong());
+
+            if let Some(artist) = &self.info.artist {
+                ui.horizontal(|ui| {
+                    // Центрируем строку «фото + имя исполнителя».
+                    let width = 40.0
+                        + ui.fonts_mut(|f| {
+                            f.layout_no_wrap(
+                                artist.clone(),
+                                egui::FontId::proportional(17.0),
+                                Color32::WHITE,
+                            )
+                            .size()
+                            .x
+                        });
+                    ui.add_space(((ui.available_width() - width) / 2.0).max(0.0));
+                    if let Some(p) = &self.artist_image {
+                        ui.add(
+                            egui::Image::from_bytes(p.uri.clone(), p.bytes.clone())
+                                .fit_to_exact_size(Vec2::splat(32.0))
+                                .corner_radius(16.0),
+                        );
+                    }
+                    ui.label(RichText::new(artist).size(17.0));
+                });
+            }
+            if let Some(album) = &self.info.album {
+                ui.label(RichText::new(album).italics().weak());
+            }
+            if self.state == PlayState::Loading {
+                ui.add_space(6.0);
+                ui.spinner();
+            }
+            if let Some(err) = &self.error {
+                ui.add_space(6.0);
+                ui.colored_label(Color32::LIGHT_RED, err);
+            }
+        });
+    }
+
+    fn handle_dropped_files(&mut self, ctx: &egui::Context) {
+        let dropped: Vec<MediaSource> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .map(|f| MediaSource::File(f.path().to_path_buf()))
+                .collect()
+        });
+        if !dropped.is_empty() {
+            self.add_sources(dropped, false);
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.handle_events();
+        self.handle_media_keys();
+        self.handle_dropped_files(ctx);
+
+        // Трек доиграл: переходим к следующему.
+        if self.state == PlayState::Playing && !self.live && self.shared.player.empty() {
+            self.next();
+        }
+        if matches!(self.state, PlayState::Playing | PlayState::Loading) {
+            ctx.request_repaint_after(Duration::from_millis(250));
+        }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        // Пробел: пауза / играть (если не печатаем в поле ввода).
+        if ui.ctx().memory(|m| m.focused().is_none())
+            && ui.input(|i| i.key_pressed(egui::Key::Space))
+        {
+            self.toggle();
+        }
+
+        egui::Panel::top("top").show(ui, |ui| {
+            ui.add_space(4.0);
+            self.top_bar(ui);
+            ui.add_space(4.0);
+        });
+        egui::Panel::bottom("transport").show(ui, |ui| self.transport(ui));
+        egui::Panel::right("playlist")
+            .resizable(true)
+            .default_size(300.0)
+            .show(ui, |ui| self.playlist_panel(ui));
+        egui::CentralPanel::default_margins().show(ui, |ui| self.now_playing(ui));
+    }
+
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        let saved = Saved {
+            playlist: self.playlist.clone(),
+            volume: self.volume,
+        };
+        if let Ok(json) = serde_json::to_string(&saved) {
+            storage.set_string(STORAGE_KEY, json);
+        }
+    }
+
+    fn on_exit(&mut self) {
+        if let Some(path) = self.now_playing_cover.take() {
+            let _ = std::fs::remove_file(path.trim_start_matches("file://"));
+        }
+    }
+}
+
+fn fmt_time(d: Duration) -> String {
+    let s = d.as_secs();
+    if s >= 3600 {
+        format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
+    } else {
+        format!("{}:{:02}", s / 60, s % 60)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fmt_time;
+    use std::time::Duration;
+
+    #[test]
+    fn formats_time() {
+        assert_eq!(fmt_time(Duration::from_secs(5)), "0:05");
+        assert_eq!(fmt_time(Duration::from_secs(185)), "3:05");
+        assert_eq!(fmt_time(Duration::from_secs(3725)), "1:02:05");
+    }
+}
