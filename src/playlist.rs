@@ -61,8 +61,8 @@ fn entry(line: &str, base: &Path) -> MediaSource {
     let path = match line.strip_prefix("file://") {
         Some(rest) => PathBuf::from(
             urlencoding::decode(rest)
-                .map_or(rest.into(), |s| s)
-                .into_owned(),
+                .map(|s| s.into_owned())
+                .unwrap_or_else(|_| rest.to_owned()),
         ),
         None => PathBuf::from(line),
     };
