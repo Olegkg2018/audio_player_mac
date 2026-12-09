@@ -17,8 +17,9 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
-      - run: cargo build --release
+      - name: Build .app and DMG (Apple Silicon + Intel)
+        run: scripts/bundle-macos.sh --universal
       - uses: actions/upload-artifact@v4
         with:
-          name: audio_player_mac-macos-arm64
-          path: target/release/audio_player_mac
+          name: AudioPlayer-dmg
+          path: target/bundle/*.dmg
