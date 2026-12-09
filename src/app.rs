@@ -1,5 +1,9 @@
 //! Окно плеера (egui) и связь с «Сейчас играет» macOS (souvlaki).
 
+mod eq_view;
+mod library_view;
+mod mini;
+
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 use std::time::Duration;
@@ -13,18 +17,27 @@ use souvlaki::{
 
 use crate::artwork;
 use crate::deck::Decks;
+use crate::eq::EqSettings;
+use crate::library;
 use crate::loader::{self, BoxedSource, Event, MediaSource, Shared};
 use crate::meta::TrackInfo;
+use crate::playlist;
+
+use library_view::LibraryView;
 
 const STORAGE_KEY: &str = "audio_player_mac_state";
 /// Длительность плавного перехода по умолчанию.
 const DEFAULT_CROSSFADE_SECS: f32 = 3.0;
 /// За сколько секунд до конца трека заранее загружать следующий.
 const PRELOAD_LEAD: Duration = Duration::from_secs(15);
-const AUDIO_EXTENSIONS: &[&str] = &[
-    "mp3", "flac", "m4a", "mp4", "aac", "alac", "ogg", "oga", "opus", "wav", "aif", "aiff", "caf",
-    "mka", "webm",
-];
+
+/// Что показано в центре окна.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+enum View {
+    #[default]
+    NowPlaying,
+    Library,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PlayState {
@@ -41,6 +54,10 @@ struct Saved {
     volume: f32,
     #[serde(default = "default_crossfade")]
     crossfade_secs: f32,
+    #[serde(default)]
+    eq: eq_view::EqState,
+    #[serde(default)]
+    view: View,
 }
 
 fn default_crossfade() -> f32 {
@@ -104,6 +121,13 @@ pub struct App {
     controls: Option<MediaControls>,
     media_rx: Receiver<MediaControlEvent>,
     now_playing_cover: Option<String>,
+
+    view: View,
+    library: LibraryView,
+    eq_settings: Arc<EqSettings>,
+    eq: eq_view::EqState,
+    show_eq: bool,
+    mini: mini::MiniState,
 }
 
 impl App {
@@ -120,7 +144,8 @@ impl App {
 
         let mut sink = rodio::DeviceSinkBuilder::open_default_sink()?;
         sink.log_on_drop(false);
-        let decks = Decks::new(sink.mixer());
+        let eq_settings = Arc::new(EqSettings::default());
+        let decks = Decks::new(sink.mixer(), eq_settings.clone());
 
         let (tx, rx) = mpsc::channel();
         let shared = Shared {
@@ -132,15 +157,26 @@ impl App {
             .storage
             .and_then(|s| s.get_string(STORAGE_KEY))
             .and_then(|s| serde_json::from_str(&s).ok());
-        let (mut playlist, volume, crossfade_secs) = match saved {
+        let (mut playlist, volume, crossfade_secs, eq, view) = match saved {
             Some(s) => (
                 s.playlist,
                 s.volume.clamp(0.0, 1.5),
                 s.crossfade_secs.clamp(0.0, 10.0),
+                s.eq,
+                s.view,
             ),
-            None => (Vec::new(), 0.8, DEFAULT_CROSSFADE_SECS),
+            None => (
+                Vec::new(),
+                0.8,
+                DEFAULT_CROSSFADE_SECS,
+                eq_view::EqState::default(),
+                View::default(),
+            ),
         };
         decks.set_volume(volume);
+        eq.apply(&eq_settings);
+
+        let library = LibraryView::open(library::default_db_path(), cc.egui_ctx.clone());
 
         // «Сейчас играет» и медиаклавиши. Создаётся в главном потоке, когда окно уже есть.
         let (media_tx, media_rx) = mpsc::channel();
@@ -206,7 +242,15 @@ impl App {
             controls,
             media_rx,
             now_playing_cover: None,
+            view,
+            library,
+            eq_settings,
+            eq,
+            show_eq: false,
+            mini: Default::default(),
         };
+        // Новые и изменённые файлы в папках медиатеки подхватываются при запуске.
+        app.library.rescan();
         if first_new < app.playlist.len() {
             app.play_index(first_new);
         }
@@ -418,9 +462,27 @@ impl App {
 
     // ---------- плейлист ----------
 
+    /// Раскрывает плейлисты (.m3u/.pls) и папки в список треков.
+    fn expand(sources: Vec<MediaSource>) -> Vec<MediaSource> {
+        let mut out = Vec::new();
+        for source in sources {
+            match &source {
+                MediaSource::File(p) if p.is_dir() => {
+                    out.extend(library::audio_files(p).into_iter().map(MediaSource::File))
+                }
+                MediaSource::File(p) if playlist::is_playlist(p) => match playlist::read(p) {
+                    Ok(items) => out.extend(items),
+                    Err(e) => tracing::warn!("плейлист: {e:#}"),
+                },
+                _ => out.push(source),
+            }
+        }
+        out
+    }
+
     fn add_sources(&mut self, sources: Vec<MediaSource>, play_first: bool) {
         let mut first = None;
-        for source in sources {
+        for source in Self::expand(sources) {
             let index = match self.playlist.iter().position(|s| *s == source) {
                 Some(i) => i,
                 None => {
@@ -433,6 +495,45 @@ impl App {
         if let Some(first) = first {
             if play_first || self.state == PlayState::Stopped && self.current.is_none() {
                 self.play_index(first);
+            }
+        }
+    }
+
+    /// Заменяет плейлист и начинает играть с `start`.
+    fn replace_playlist(&mut self, sources: Vec<MediaSource>, start: usize) {
+        self.stop();
+        self.current = None;
+        self.playlist = Self::expand(sources);
+        if start < self.playlist.len() {
+            self.play_index(start);
+        }
+    }
+
+    fn clear_playlist(&mut self) {
+        self.stop();
+        self.current = None;
+        self.playlist.clear();
+    }
+
+    fn import_playlist(&mut self) {
+        let file = rfd::FileDialog::new()
+            .set_title("Открыть плейлист")
+            .add_filter("Плейлист", playlist::PLAYLIST_EXTENSIONS)
+            .pick_file();
+        if let Some(file) = file {
+            self.add_sources(vec![MediaSource::File(file)], false);
+        }
+    }
+
+    fn export_playlist(&mut self) {
+        let file = rfd::FileDialog::new()
+            .set_title("Сохранить плейлист")
+            .set_file_name("Плейлист.m3u8")
+            .add_filter("M3U8", &["m3u8", "m3u"])
+            .save_file();
+        if let Some(file) = file {
+            if let Err(e) = playlist::write_m3u(&file, &self.playlist) {
+                self.error = Some(format!("{e:#}"));
             }
         }
     }
@@ -455,7 +556,8 @@ impl App {
     fn pick_files(&mut self) {
         let files = rfd::FileDialog::new()
             .set_title("Выберите аудиофайлы")
-            .add_filter("Аудио", AUDIO_EXTENSIONS)
+            .add_filter("Аудио", library::AUDIO_EXTENSIONS)
+            .add_filter("Плейлист", playlist::PLAYLIST_EXTENSIONS)
             .pick_files();
         if let Some(files) = files {
             self.add_sources(files.into_iter().map(MediaSource::File).collect(), false);
@@ -701,6 +803,22 @@ impl App {
 
     fn top_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.view, View::NowPlaying, "🎧 Сейчас играет");
+            ui.selectable_value(&mut self.view, View::Library, "📚 Медиатека");
+            ui.separator();
+            if ui.selectable_label(self.show_eq, "🎚 Эквалайзер").clicked() {
+                self.show_eq = !self.show_eq;
+            }
+            if ui
+                .button("🗗 Мини")
+                .on_hover_text("Маленькое окно поверх остальных")
+                .clicked()
+            {
+                self.enter_mini(ui.ctx());
+            }
+        });
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
             if ui.button("📂 Добавить файлы…").clicked() {
                 self.pick_files();
             }
@@ -807,7 +925,32 @@ impl App {
     }
 
     fn playlist_panel(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Плейлист");
+        ui.horizontal(|ui| {
+            ui.heading("Плейлист");
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.menu_button("…", |ui| {
+                    if ui.button("Открыть .m3u / .pls…").clicked() {
+                        self.import_playlist();
+                    }
+                    if ui
+                        .add_enabled(
+                            !self.playlist.is_empty(),
+                            egui::Button::new("Сохранить как .m3u8…"),
+                        )
+                        .clicked()
+                    {
+                        self.export_playlist();
+                    }
+                    ui.separator();
+                    if ui
+                        .add_enabled(!self.playlist.is_empty(), egui::Button::new("Очистить"))
+                        .clicked()
+                    {
+                        self.clear_playlist();
+                    }
+                });
+            });
+        });
         ui.separator();
         if self.playlist.is_empty() {
             ui.label("Пусто. Добавьте файлы, перетащите их в окно или вставьте ссылку.");
@@ -936,6 +1079,7 @@ impl eframe::App for App {
         self.handle_events();
         self.handle_media_keys();
         self.handle_dropped_files(ctx);
+        self.library.poll();
 
         // Конец трека: заранее грузим следующий и делаем плавный переход.
         self.auto_advance();
@@ -952,6 +1096,11 @@ impl eframe::App for App {
             self.toggle();
         }
 
+        if self.mini.active {
+            self.mini_ui(ui);
+            return;
+        }
+
         egui::Panel::top("top").show(ui, |ui| {
             ui.add_space(4.0);
             self.top_bar(ui);
@@ -962,7 +1111,11 @@ impl eframe::App for App {
             .resizable(true)
             .default_size(300.0)
             .show(ui, |ui| self.playlist_panel(ui));
-        egui::CentralPanel::default_margins().show(ui, |ui| self.now_playing(ui));
+        egui::CentralPanel::default_margins().show(ui, |ui| match self.view {
+            View::NowPlaying => self.now_playing(ui),
+            View::Library => self.library_ui(ui),
+        });
+        self.eq_window(ui.ctx());
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
@@ -970,6 +1123,8 @@ impl eframe::App for App {
             playlist: self.playlist.clone(),
             volume: self.volume,
             crossfade_secs: self.crossfade_secs,
+            eq: self.eq.clone(),
+            view: self.view,
         };
         if let Ok(json) = serde_json::to_string(&saved) {
             storage.set_string(STORAGE_KEY, json);

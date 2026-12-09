@@ -5,9 +5,12 @@
 mod app;
 mod artwork;
 mod deck;
+mod eq;
 mod fader;
+mod library;
 mod loader;
 mod meta;
+mod playlist;
 
 use loader::MediaSource;
 

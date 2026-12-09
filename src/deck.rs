@@ -8,24 +8,27 @@ use rodio::mixer::Mixer;
 use rodio::source::SeekError;
 use rodio::{Player, Source};
 
+use crate::eq::{EqSettings, Equalizer};
 use crate::fader::{FadeControl, Fader};
 
 pub struct Decks {
     players: [Player; 2],
     faders: [Option<Arc<FadeControl>>; 2],
     active: usize,
+    eq: Arc<EqSettings>,
 }
 
 impl Decks {
-    pub fn new(mixer: &Mixer) -> Self {
-        Self::from_players([Player::connect_new(mixer), Player::connect_new(mixer)])
+    pub fn new(mixer: &Mixer, eq: Arc<EqSettings>) -> Self {
+        Self::from_players([Player::connect_new(mixer), Player::connect_new(mixer)], eq)
     }
 
-    fn from_players(players: [Player; 2]) -> Self {
+    fn from_players(players: [Player; 2], eq: Arc<EqSettings>) -> Self {
         Self {
             players,
             faders: [None, None],
             active: 0,
+            eq,
         }
     }
 
@@ -51,6 +54,7 @@ impl Decks {
 
         let player = &self.players[self.active];
         player.clear();
+        let source = Equalizer::new(source, self.eq.clone());
         let (fader, control) = Fader::new(source, if overlap { 0.0 } else { 1.0 });
         if overlap {
             control.fade_to(1.0, crossfade);
@@ -112,7 +116,7 @@ mod tests {
             std::thread::spawn(move || output.for_each(drop));
             player
         };
-        Decks::from_players([player(), player()])
+        Decks::from_players([player(), player()], Default::default())
     }
 
     fn tone() -> impl Source + Send {

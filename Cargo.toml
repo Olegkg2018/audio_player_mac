@@ -23,6 +23,8 @@ tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 urlencoding = "2"
+rusqlite = { version = "0.43", features = ["bundled"] }
+dirs = "7.0.0"
 
 [profile.release]
 lto = "thin"
