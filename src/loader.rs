@@ -4,14 +4,12 @@ use std::fs::File;
 use std::io::{BufReader, Seek, SeekFrom};
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
-use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
 use icy_metadata::{IcyHeaders, IcyMetadataReader, RequestIcyMetadata};
-use rodio::{Decoder, Player, Source};
+use rodio::{Decoder, Source};
 use stream_download::http::reqwest::Client;
 use stream_download::http::HttpStream;
 use stream_download::source::{ContentLength, SourceStream};
@@ -41,12 +39,15 @@ impl MediaSource {
     }
 }
 
+/// Готовый к воспроизведению звук любого вида (файл, поток, радио).
+pub type BoxedSource = Box<dyn Source + Send>;
+
 /// События от фоновых задач к интерфейсу. `generation` отличает текущий трек от
 /// уже переключённого, чтобы запоздавший результат не перезаписал новый.
 pub enum Event {
-    Started {
+    Ready {
         generation: u64,
-        duration: Option<Duration>,
+        source: BoxedSource,
         seekable: bool,
         live: bool,
     },
@@ -71,11 +72,21 @@ pub enum Event {
     },
 }
 
-/// То, что фоновой задаче нужно от приложения.
+impl Event {
+    pub fn generation(&self) -> u64 {
+        match self {
+            Event::Ready { generation, .. }
+            | Event::Info { generation, .. }
+            | Event::ArtistImage { generation, .. }
+            | Event::AlbumCover { generation, .. }
+            | Event::Error { generation, .. } => *generation,
+        }
+    }
+}
+
+/// Канал от фоновых задач к интерфейсу.
 #[derive(Clone)]
 pub struct Shared {
-    pub player: Arc<Player>,
-    pub generation: Arc<AtomicU64>,
     pub tx: Sender<Event>,
     pub ctx: eframe::egui::Context,
 }
@@ -86,33 +97,21 @@ impl Shared {
         self.ctx.request_repaint();
     }
 
-    fn is_current(&self, generation: u64) -> bool {
-        self.generation.load(Ordering::SeqCst) == generation
-    }
-
-    /// Ставит готовый источник в плеер, если пользователь ещё не переключил трек.
-    fn start<S>(&self, generation: u64, source: S, seekable: bool, live: bool) -> bool
+    /// Отдаёт готовый источник интерфейсу; включать его будет он (с кроссфейдом).
+    fn ready<S>(&self, generation: u64, source: S, seekable: bool, live: bool)
     where
         S: Source + Send + 'static,
     {
-        if !self.is_current(generation) {
-            return false;
-        }
-        let duration = source.total_duration();
-        self.player.clear();
-        self.player.append(source);
-        self.player.play();
-        self.send(Event::Started {
+        self.send(Event::Ready {
             generation,
-            duration,
+            source: Box::new(source),
             seekable,
             live,
         });
-        true
     }
 }
 
-/// Загружает трек и запускает его. Ошибка отправляется в интерфейс.
+/// Загружает трек в фоне. Ошибка отправляется в интерфейс.
 pub async fn load(shared: Shared, generation: u64, source: MediaSource) {
     let result = match source {
         MediaSource::File(path) => {
@@ -147,7 +146,7 @@ fn load_file(shared: &Shared, generation: u64, path: PathBuf) -> Result<()> {
         builder = builder.with_hint(ext);
     }
     let decoder = builder.build().context("формат не поддерживается")?;
-    shared.start(generation, decoder, true, false);
+    shared.ready(generation, decoder, true, false);
     Ok(())
 }
 
@@ -231,7 +230,7 @@ async fn load_radio(
             builder = builder.with_mime_type(mime);
         }
         let decoder = builder.build().context("формат потока не поддерживается")?;
-        shared2.start(generation, decoder, false, true);
+        shared2.ready(generation, decoder, false, true);
         Ok(())
     })
     .await??;
@@ -274,7 +273,7 @@ async fn load_remote_file(
             builder = builder.with_hint(hint);
         }
         let decoder = builder.build().context("формат файла не поддерживается")?;
-        shared2.start(generation, decoder, true, false);
+        shared2.ready(generation, decoder, true, false);
         Ok(())
     })
     .await??;
@@ -307,12 +306,8 @@ mod tests {
     }
 
     fn shared() -> (Shared, std::sync::mpsc::Receiver<Event>) {
-        // Плеер без звуковой карты: для теста достаточно очереди.
-        let (player, _output) = Player::new();
         let (tx, rx) = std::sync::mpsc::channel();
         let shared = Shared {
-            player: Arc::new(player),
-            generation: Arc::new(AtomicU64::new(1)),
             tx,
             ctx: Default::default(),
         };
@@ -320,45 +315,32 @@ mod tests {
     }
 
     #[test]
-    fn local_file_starts_with_duration() {
+    fn local_file_is_ready_with_duration() {
         let dir = std::env::temp_dir().join(format!("apm-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("silence.wav");
         write_wav(&path);
 
         let (shared, rx) = shared();
-        load_file(&shared, 1, path).unwrap();
+        load_file(&shared, 7, path).unwrap();
 
-        let mut started = None;
-        while let Ok(event) = rx.try_recv() {
-            if let Event::Started {
-                duration, seekable, ..
-            } = event
-            {
-                started = Some((duration, seekable));
-            }
-        }
-        let (duration, seekable) = started.expect("трек должен запуститься");
+        let ready = rx.try_iter().find_map(|event| match event {
+            Event::Ready {
+                generation,
+                source,
+                seekable,
+                ..
+            } => Some((generation, source, seekable)),
+            _ => None,
+        });
+        let (generation, source, seekable) = ready.expect("трек должен загрузиться");
+        assert_eq!(generation, 7);
         assert!(seekable);
-        let secs = duration.expect("длительность известна").as_secs_f32();
+        let secs = source
+            .total_duration()
+            .expect("длительность известна")
+            .as_secs_f32();
         assert!((secs - 1.0).abs() < 0.05, "длительность {secs}");
-        assert!(!shared.player.empty());
-        std::fs::remove_dir_all(dir).ok();
-    }
-
-    #[test]
-    fn stale_generation_is_ignored() {
-        let dir = std::env::temp_dir().join(format!("apm-test2-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("silence.wav");
-        write_wav(&path);
-
-        let (shared, rx) = shared();
-        shared.generation.store(2, Ordering::SeqCst);
-        load_file(&shared, 1, path).unwrap();
-
-        assert!(rx.try_iter().all(|e| !matches!(e, Event::Started { .. })));
-        assert!(shared.player.empty());
         std::fs::remove_dir_all(dir).ok();
     }
 }

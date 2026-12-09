@@ -4,6 +4,8 @@
 
 mod app;
 mod artwork;
+mod deck;
+mod fader;
 mod loader;
 mod meta;
 

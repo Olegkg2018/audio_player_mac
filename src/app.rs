@@ -1,22 +1,26 @@
 //! Окно плеера (egui) и связь с «Сейчас играет» macOS (souvlaki).
 
-use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 use std::time::Duration;
 
 use eframe::egui::{self, Align, Color32, Layout, RichText, Vec2};
-use rodio::{MixerDeviceSink, Player};
+use rodio::{MixerDeviceSink, Source};
 use souvlaki::{
     MediaControlEvent, MediaControls, MediaMetadata, MediaPlayback, MediaPosition, PlatformConfig,
     SeekDirection,
 };
 
 use crate::artwork;
-use crate::loader::{self, Event, MediaSource, Shared};
+use crate::deck::Decks;
+use crate::loader::{self, BoxedSource, Event, MediaSource, Shared};
 use crate::meta::TrackInfo;
 
 const STORAGE_KEY: &str = "audio_player_mac_state";
+/// Длительность плавного перехода по умолчанию.
+const DEFAULT_CROSSFADE_SECS: f32 = 3.0;
+/// За сколько секунд до конца трека заранее загружать следующий.
+const PRELOAD_LEAD: Duration = Duration::from_secs(15);
 const AUDIO_EXTENSIONS: &[&str] = &[
     "mp3", "flac", "m4a", "mp4", "aac", "alac", "ogg", "oga", "opus", "wav", "aif", "aiff", "caf",
     "mka", "webm",
@@ -35,6 +39,30 @@ enum PlayState {
 struct Saved {
     playlist: Vec<MediaSource>,
     volume: f32,
+    #[serde(default = "default_crossfade")]
+    crossfade_secs: f32,
+}
+
+fn default_crossfade() -> f32 {
+    DEFAULT_CROSSFADE_SECS
+}
+
+/// Следующий трек, загружаемый заранее, чтобы переход начался вовремя.
+/// Его события копятся здесь и применяются в момент перехода.
+struct Preload {
+    index: usize,
+    generation: u64,
+    events: Vec<Event>,
+}
+
+impl Preload {
+    fn is_ready(&self) -> bool {
+        self.events.iter().any(|e| matches!(e, Event::Ready { .. }))
+    }
+
+    fn failed(&self) -> bool {
+        self.events.iter().any(|e| matches!(e, Event::Error { .. }))
+    }
 }
 
 /// Картинка, загруженная в egui. URI уникален, чтобы egui не показывал старую из кэша.
@@ -46,6 +74,7 @@ struct Picture {
 pub struct App {
     rt: tokio::runtime::Runtime,
     _sink: MixerDeviceSink,
+    decks: Decks,
     shared: Shared,
     rx: Receiver<Event>,
     http: reqwest::Client,
@@ -53,6 +82,9 @@ pub struct App {
     playlist: Vec<MediaSource>,
     current: Option<usize>,
     generation: u64,
+    next_generation: u64,
+    preload: Option<Preload>,
+    crossfade_secs: f32,
     state: PlayState,
     duration: Option<Duration>,
     seekable: bool,
@@ -88,12 +120,10 @@ impl App {
 
         let mut sink = rodio::DeviceSinkBuilder::open_default_sink()?;
         sink.log_on_drop(false);
-        let player = Arc::new(Player::connect_new(sink.mixer()));
+        let decks = Decks::new(sink.mixer());
 
         let (tx, rx) = mpsc::channel();
         let shared = Shared {
-            player,
-            generation: Default::default(),
             tx,
             ctx: cc.egui_ctx.clone(),
         };
@@ -102,11 +132,15 @@ impl App {
             .storage
             .and_then(|s| s.get_string(STORAGE_KEY))
             .and_then(|s| serde_json::from_str(&s).ok());
-        let (mut playlist, volume) = match saved {
-            Some(s) => (s.playlist, s.volume.clamp(0.0, 1.5)),
-            None => (Vec::new(), 0.8),
+        let (mut playlist, volume, crossfade_secs) = match saved {
+            Some(s) => (
+                s.playlist,
+                s.volume.clamp(0.0, 1.5),
+                s.crossfade_secs.clamp(0.0, 10.0),
+            ),
+            None => (Vec::new(), 0.8, DEFAULT_CROSSFADE_SECS),
         };
-        shared.player.set_volume(volume);
+        decks.set_volume(volume);
 
         // «Сейчас играет» и медиаклавиши. Создаётся в главном потоке, когда окно уже есть.
         let (media_tx, media_rx) = mpsc::channel();
@@ -145,12 +179,16 @@ impl App {
         let mut app = Self {
             rt,
             _sink: sink,
+            decks,
             shared,
             rx,
             http: artwork::client(),
             playlist,
             current: None,
             generation: 0,
+            next_generation: 0,
+            preload: None,
+            crossfade_secs,
             state: PlayState::Stopped,
             duration: None,
             seekable: false,
@@ -177,12 +215,19 @@ impl App {
 
     // ---------- управление воспроизведением ----------
 
-    fn play_index(&mut self, index: usize) {
-        let Some(source) = self.playlist.get(index).cloned() else {
-            return;
-        };
-        self.generation = self.shared.generation.fetch_add(1, Ordering::SeqCst) + 1;
-        self.shared.player.clear();
+    fn new_generation(&mut self) -> u64 {
+        self.next_generation += 1;
+        self.next_generation
+    }
+
+    fn crossfade(&self) -> Duration {
+        Duration::from_secs_f32(self.crossfade_secs)
+    }
+
+    /// Переключает интерфейс на трек `index` (старый трек пока продолжает звучать:
+    /// он затухнет, когда новый будет готов).
+    fn switch_to(&mut self, index: usize, generation: u64) {
+        self.generation = generation;
         self.current = Some(index);
         self.state = PlayState::Loading;
         self.duration = None;
@@ -190,15 +235,98 @@ impl App {
         self.live = false;
         self.error = None;
         self.info = TrackInfo {
-            title: Some(source.label()),
+            title: self.playlist.get(index).map(MediaSource::label),
             ..Default::default()
         };
         self.forget_picture(true);
         self.forget_picture(false);
         self.artist_requested = None;
         self.cover_requested = None;
+    }
+
+    fn play_index(&mut self, index: usize) {
+        let Some(source) = self.playlist.get(index).cloned() else {
+            return;
+        };
+        self.preload = None;
+        let generation = self.new_generation();
+        self.switch_to(index, generation);
         self.rt
-            .spawn(loader::load(self.shared.clone(), self.generation, source));
+            .spawn(loader::load(self.shared.clone(), generation, source));
+        self.update_now_playing();
+    }
+
+    /// Заранее загружает следующий трек, чтобы кроссфейд начался точно вовремя.
+    fn preload_next(&mut self) {
+        let Some(index) = self.current.map(|i| i + 1) else {
+            return;
+        };
+        let Some(source) = self.playlist.get(index).cloned() else {
+            return;
+        };
+        let generation = self.new_generation();
+        self.preload = Some(Preload {
+            index,
+            generation,
+            events: Vec::new(),
+        });
+        self.rt
+            .spawn(loader::load(self.shared.clone(), generation, source));
+    }
+
+    /// Делает заранее загруженный трек текущим: начинается кроссфейд.
+    fn promote_preload(&mut self) {
+        let Some(preload) = self.preload.take() else {
+            return;
+        };
+        self.switch_to(preload.index, preload.generation);
+        for event in preload.events {
+            self.handle_event(event);
+        }
+        self.update_now_playing();
+    }
+
+    /// Следит за концом трека: заранее грузит следующий и вовремя запускает переход.
+    fn auto_advance(&mut self) {
+        if self.state != PlayState::Playing || self.live {
+            return;
+        }
+        if let Some(duration) = self.duration {
+            let remaining = duration.saturating_sub(self.decks.position());
+            let has_next = self.current.is_some_and(|i| i + 1 < self.playlist.len());
+            if has_next && self.preload.is_none() && remaining <= PRELOAD_LEAD {
+                self.preload_next();
+            }
+            let ready = self.preload.as_ref().is_some_and(Preload::is_ready);
+            if ready && remaining <= self.crossfade() {
+                self.promote_preload();
+                return;
+            }
+        }
+        if self.decks.finished() {
+            match self.preload.as_ref() {
+                // Следующий трек ещё грузится: подождём его, а не начнём загрузку заново.
+                Some(p) if !p.failed() => {
+                    if p.is_ready() {
+                        self.promote_preload();
+                    }
+                }
+                _ => self.next(),
+            }
+        }
+    }
+
+    fn start_source(&mut self, source: BoxedSource, seekable: bool, live: bool) {
+        self.duration = source.total_duration();
+        self.seekable = seekable && self.duration.is_some();
+        self.live = live;
+        let crossfade = if self.state == PlayState::Paused {
+            Duration::ZERO
+        } else {
+            self.crossfade()
+        };
+        self.decks.start(source, crossfade);
+        self.state = PlayState::Playing;
         self.update_now_playing();
     }
 
@@ -216,7 +344,7 @@ impl App {
 
     fn pause(&mut self) {
         if self.state == PlayState::Playing {
-            self.shared.player.pause();
+            self.decks.pause();
             self.state = PlayState::Paused;
             self.update_playback();
         }
@@ -224,7 +352,7 @@ impl App {
 
     fn resume(&mut self) {
         if self.state == PlayState::Paused {
-            self.shared.player.play();
+            self.decks.play();
             self.state = PlayState::Playing;
             self.update_playback();
         }
@@ -232,8 +360,9 @@ impl App {
 
     fn stop(&mut self) {
         // Новое поколение: запоздавшие результаты загрузки будут отброшены.
-        self.generation = self.shared.generation.fetch_add(1, Ordering::SeqCst) + 1;
-        self.shared.player.clear();
+        self.generation = self.new_generation();
+        self.preload = None;
+        self.decks.stop();
         self.state = PlayState::Stopped;
         self.update_playback();
     }
@@ -248,7 +377,7 @@ impl App {
 
     fn previous(&mut self) {
         // Как в обычных плеерах: если трек играет дольше 3 секунд, начинаем его сначала.
-        if self.seekable && self.shared.player.get_pos() > Duration::from_secs(3) {
+        if self.seekable && self.decks.position() > Duration::from_secs(3) {
             self.seek(Duration::ZERO);
             return;
         }
@@ -267,14 +396,14 @@ impl App {
             Some(d) => pos.min(d.saturating_sub(Duration::from_millis(500))),
             None => pos,
         };
-        if let Err(e) = self.shared.player.try_seek(pos) {
+        if let Err(e) = self.decks.try_seek(pos) {
             tracing::warn!("перемотка не удалась: {e}");
         }
         self.update_playback();
     }
 
     fn seek_by(&mut self, direction: SeekDirection, amount: Duration) {
-        let pos = self.shared.player.get_pos();
+        let pos = self.decks.position();
         let target = match direction {
             SeekDirection::Forward => pos + amount,
             SeekDirection::Backward => pos.saturating_sub(amount),
@@ -284,7 +413,7 @@ impl App {
 
     fn set_volume(&mut self, volume: f32) {
         self.volume = volume;
-        self.shared.player.set_volume(volume);
+        self.decks.set_volume(volume);
     }
 
     // ---------- плейлист ----------
@@ -347,56 +476,61 @@ impl App {
 
     fn handle_events(&mut self) {
         while let Ok(event) = self.rx.try_recv() {
-            match event {
-                Event::Started {
-                    generation,
-                    duration,
-                    seekable,
-                    live,
-                } if generation == self.generation => {
-                    self.state = PlayState::Playing;
-                    self.duration = duration;
-                    self.seekable = seekable && duration.is_some();
-                    self.live = live;
-                    self.update_now_playing();
-                }
-                Event::Info { generation, info } if generation == self.generation => {
-                    self.apply_info(info);
-                }
-                Event::ArtistImage {
-                    generation,
-                    artist,
-                    image,
-                } if generation == self.generation => {
-                    if self.info.artist.as_deref() == Some(artist.as_str()) {
-                        self.forget_picture(false);
-                        self.artist_image = image.map(|b| self.new_picture("artist", b));
-                        self.update_now_playing();
-                    }
-                }
-                Event::AlbumCover {
-                    generation,
-                    artist,
-                    title,
-                    image: Some(image),
-                } if generation == self.generation
-                    && self.cover.is_none()
-                    && self.info.artist.as_deref() == Some(artist.as_str())
-                    && self.info.title.as_deref() == Some(title.as_str()) =>
-                {
-                    self.cover = Some(self.new_picture("cover", image));
-                    self.update_now_playing();
-                }
-                Event::Error {
-                    generation,
-                    message,
-                } if generation == self.generation => {
-                    self.state = PlayState::Stopped;
-                    self.error = Some(message);
-                    self.update_playback();
-                }
-                _ => {} // устаревшее событие от предыдущего трека
+            match &mut self.preload {
+                // События заранее загружаемого трека ждут момента перехода.
+                Some(p) if p.generation == event.generation() => p.events.push(event),
+                _ => self.handle_event(event),
             }
+        }
+    }
+
+    fn handle_event(&mut self, event: Event) {
+        match event {
+            Event::Ready {
+                generation,
+                source,
+                seekable,
+                live,
+            } if generation == self.generation => {
+                self.start_source(source, seekable, live);
+            }
+            Event::Info { generation, info } if generation == self.generation => {
+                self.apply_info(info);
+            }
+            Event::ArtistImage {
+                generation,
+                artist,
+                image,
+            } if generation == self.generation => {
+                if self.info.artist.as_deref() == Some(artist.as_str()) {
+                    self.forget_picture(false);
+                    self.artist_image = image.map(|b| self.new_picture("artist", b));
+                    self.update_now_playing();
+                }
+            }
+            Event::AlbumCover {
+                generation,
+                artist,
+                title,
+                image: Some(image),
+            } if generation == self.generation
+                && self.cover.is_none()
+                && self.info.artist.as_deref() == Some(artist.as_str())
+                && self.info.title.as_deref() == Some(title.as_str()) =>
+            {
+                self.cover = Some(self.new_picture("cover", image));
+                self.update_now_playing();
+            }
+            Event::Error {
+                generation,
+                message,
+            } if generation == self.generation => {
+                self.decks.stop();
+                self.state = PlayState::Stopped;
+                self.error = Some(message);
+                self.update_playback();
+            }
+            _ => {} // устаревшее событие от предыдущего трека
         }
     }
 
@@ -552,7 +686,7 @@ impl App {
     }
 
     fn update_playback(&mut self) {
-        let progress = (!self.live).then(|| MediaPosition(self.shared.player.get_pos()));
+        let progress = (!self.live).then(|| MediaPosition(self.decks.position()));
         let playback = match self.state {
             PlayState::Playing | PlayState::Loading => MediaPlayback::Playing { progress },
             PlayState::Paused => MediaPlayback::Paused { progress },
@@ -626,7 +760,18 @@ impl App {
                 ui.label("🔊");
                 ui.separator();
 
-                let pos = self.shared.player.get_pos();
+                ui.add(
+                    egui::DragValue::new(&mut self.crossfade_secs)
+                        .range(0.0..=10.0)
+                        .speed(0.1)
+                        .fixed_decimals(1)
+                        .suffix(" с"),
+                )
+                .on_hover_text("Плавный переход между треками (0 — выключен)");
+                ui.label("⇄");
+                ui.separator();
+
+                let pos = self.decks.position();
                 if self.live {
                     ui.label(
                         RichText::new(format!("● В эфире  {}", fmt_time(pos)))
@@ -792,10 +937,8 @@ impl eframe::App for App {
         self.handle_media_keys();
         self.handle_dropped_files(ctx);
 
-        // Трек доиграл: переходим к следующему.
-        if self.state == PlayState::Playing && !self.live && self.shared.player.empty() {
-            self.next();
-        }
+        // Конец трека: заранее грузим следующий и делаем плавный переход.
+        self.auto_advance();
         if matches!(self.state, PlayState::Playing | PlayState::Loading) {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
@@ -826,6 +969,7 @@ impl eframe::App for App {
         let saved = Saved {
             playlist: self.playlist.clone(),
             volume: self.volume,
+            crossfade_secs: self.crossfade_secs,
         };
         if let Ok(json) = serde_json::to_string(&saved) {
             storage.set_string(STORAGE_KEY, json);
